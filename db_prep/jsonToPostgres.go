@@ -9,16 +9,8 @@ import (
 	"encoding/json"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
-)
-
-// DB connection details
-const (
-	host     = "localhost"
-	port     = 5432
-	user     = "workout_app_user"
-	password = "super_secure_password"
-	dbname   = "workout_app_db"
 )
 
 var schema = `
@@ -88,6 +80,19 @@ func main() {
 	}
 	defer file.Close()
 
+	err = godotenv.Load()
+
+	if err != nil {
+		log.Fatal("Error loading .env file")
+	}
+
+	// DB connection details
+	host := os.Getenv("PSQL_HOST")
+	port := os.Getenv("PSQL_PORT")
+	user := os.Getenv("PSQL_USER")
+	password := os.Getenv("PSQL_PASSWORD")
+	dbname := os.Getenv("PSQL_DB_NAME")
+
 	db, err := connectToDb(host, port, user, password, dbname)
 
 	if err != nil {
@@ -115,14 +120,15 @@ func main() {
 		for i := 0; i < len(data.Exercises); i++ {
 			// tx.MustExec("INSERT INTO exercises (name, description, category_id, equipment, primary_muscle, secondary_muscle) VALUES ($1, $2, $3, $4, $5, $6)", data.Exercises[i].Name, data.Exercises[i].Description, data.Exercises[i].Category, data.Exercises[i].Equipment, data.Exercises[i].PrimaryMuscles, data.Exercises[i].SecondaryMuscles)
 		}
+		fmt.Println("Successfully loaded %d exercises.\n", len(data.Exercises))
 	}
 
 	// tx.Commit()
 
 }
 
-func connectToDb(host string, port int, user string, password string, dbname string) (*sqlx.DB, error) {
-	psqlInfo := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
+func connectToDb(host string, port string, user string, password string, dbname string) (*sqlx.DB, error) {
+	psqlInfo := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
 		host, port, user, password, dbname)
 
 	// SQLX opens and pings the DB
