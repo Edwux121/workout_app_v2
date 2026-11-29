@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
+	"time"
 
 	"encoding/json"
 
@@ -103,22 +105,6 @@ func main() {
 		log.Fatal(err)
 	}
 
-	client := setupS3Client()
-
-	bucketName := os.Getenv("S3_BUCKET_NAME")
-	_, err = client.CreateBucket(context.TODO(), &s3.CreateBucketInput{
-		Bucket: aws.String(bucketName),
-	})
-
-	if err != nil {
-		fmt.Printf("Bucket creation note: %v\n", err)
-	} else {
-		fmt.Println("Bucket created successfully!")
-	}
-
-	prepareDatabase(db)
-	defer db.Close()
-
 	var data ExerciseWrapper
 
 	decoder := json.NewDecoder(file)
@@ -128,20 +114,11 @@ func main() {
 		log.Fatalf("Failed to decode JSON: %v", err)
 	}
 
-	// tx := db.MustBegin()
+	s3Client := setupS3Client()
+	prepareS3(s3Client)
+	prepareDatabase(db, data)
 
-	if len(data.Exercises) > 0 {
-		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
-		fmt.Println("Uploading decoded data to Postgres")
-
-		for i := 0; i < len(data.Exercises); i++ {
-			// tx.MustExec("INSERT INTO exercises (name, description, category_id, equipment, primary_muscle, secondary_muscle) VALUES ($1, $2, $3, $4, $5, $6)", data.Exercises[i].Name, data.Exercises[i].Description, data.Exercises[i].Category, data.Exercises[i].Equipment, data.Exercises[i].PrimaryMuscles, data.Exercises[i].SecondaryMuscles)
-		}
-		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
-	}
-
-	// tx.Commit()
-
+	defer db.Close()
 }
 
 func connectToDb(host string, port string, user string, password string, dbname string) (*sqlx.DB, error) {
@@ -157,12 +134,22 @@ func connectToDb(host string, port string, user string, password string, dbname 
 	return db, nil
 }
 
-func prepareDatabase(db *sqlx.DB) {
-	// TODO check if the tables already exists, if so skip this step
+func prepareDatabase(db *sqlx.DB, data ExerciseWrapper) {
+	//TODO check if the tables already exists, if so skip this step
 	db.MustExec(schema)
 
 	tx := db.MustBegin()
-	tx.MustExec("INSERT INTO exercises_categories (exercise_type) VALUES ($1), ($2), ($3)", "strength", "cardio", "stretching")
+	if len(data.Exercises) > 0 {
+		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
+		fmt.Println("Uploading decoded data to Postgres")
+
+		tx.MustExec("INSERT INTO exercises_categories (exercise_type) VALUES ($1), ($2), ($3)", "strength", "cardio", "stretching")
+
+		for i := 0; i < len(data.Exercises); i++ {
+			tx.MustExec("INSERT INTO exercises (name, description, category_id, equipment, primary_muscle, secondary_muscle) VALUES ($1, $2, $3, $4, $5, $6)", data.Exercises[i].Name, data.Exercises[i].Description, data.Exercises[i].Category, data.Exercises[i].Equipment, data.Exercises[i].PrimaryMuscles, data.Exercises[i].SecondaryMuscles)
+		}
+		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
+	}
 	tx.Commit()
 }
 
@@ -189,5 +176,60 @@ func setupS3Client() *s3.Client {
 	})
 
 	return client
+
+}
+
+func prepareS3(client *s3.Client) {
+	bucketName := os.Getenv("S3_BUCKET_NAME")
+	_, err := client.CreateBucket(context.TODO(), &s3.CreateBucketInput{
+		Bucket: aws.String(bucketName),
+	})
+
+	if err != nil {
+		fmt.Printf("Bucket creation note: %v\n", err)
+	} else {
+		fmt.Println("Bucket created successfully!")
+
+		entries, err := os.ReadDir("images/flat")
+
+		if err != nil {
+			fmt.Printf("Could not read images directory: %v", err)
+		} else {
+			count := 0
+			fileNames := []string{}
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					fileNames = slices.Insert(fileNames, count, entry.Name())
+					count++
+				}
+			}
+			for i := 0; i < count; i++ {
+				imgPath := "images/flat/" + fileNames[i]
+				file, err := os.Open(imgPath)
+
+				if err != nil {
+					fmt.Printf("Couldn't open file %v to upload. Error: %v\n", fileNames[i], err)
+				} else {
+					defer file.Close()
+					_, err := client.PutObject(context.TODO(), &s3.PutObjectInput{
+						Bucket: aws.String(bucketName),
+						Key:    aws.String(imgPath),
+						Body:   file,
+					})
+					if err != nil {
+						fmt.Printf("Could not upload the file: %v", err)
+					} else {
+						err = s3.NewObjectExistsWaiter(client).Wait(
+							context.TODO(), &s3.HeadObjectInput{Bucket: aws.String(bucketName), Key: aws.String(imgPath)}, time.Minute)
+						if err != nil {
+							fmt.Printf("Failed attempt to wait for object %s to exists. \n", imgPath)
+						} else {
+							fmt.Printf("Successfully uploaded %s to %s bucket. \n", imgPath, bucketName)
+						}
+					}
+				}
+			}
+		}
+	}
 
 }
