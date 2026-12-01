@@ -66,21 +66,33 @@ CREATE TABLE logs (
 );
 `
 
-// Required to access nested JSON data like exercises.name_en
+// Accessing nested information in json
 type ExerciseWrapper struct {
 	Exercises []Exercise `json:"exercises"`
 }
 
 type Exercise struct {
-	Name             string   `json:"name_en"`
-	Description      string   `json:"description_en"`
-	Category         string   `json:"category"`
-	Equipment        string   `json:"equipment"`
-	PrimaryMuscles   []string `json:"primary_muscles"`
-	SecondaryMuscles []string `json:"secondary_muscles"`
+	Name             string         `json:"name_en"`
+	Description      string         `json:"description_en"`
+	Category         string         `json:"category"`
+	Equipment        string         `json:"equipment"`
+	PrimaryMuscles   []string       `json:"primary_muscles"`
+	SecondaryMuscles []string       `json:"secondary_muscles"`
+	Images           ExerciseImages `json:"images""`
+}
+
+type ExerciseImages struct {
+	Flat FlatImages `json:"flat"`
+}
+
+type FlatImages struct {
+	Main  *string `json:"main"`
+	Start *string `json:"start"`
+	Peak  *string `json:"peak"`
 }
 
 func main() {
+
 	file, err := os.Open("exercises.json")
 	if err != nil {
 		log.Fatalf("Failed to open file: %v", err)
@@ -135,7 +147,16 @@ func connectToDb(host string, port string, user string, password string, dbname 
 }
 
 func prepareDatabase(db *sqlx.DB, data ExerciseWrapper) {
-	//TODO check if the tables already exists, if so skip this step
+	s3Endpoint := os.Getenv("S3_ENDPOINT")
+	s3Bucket := os.Getenv("S3_BUCKET_NAME")
+	categoryIDs := map[string]int{
+		"strength":    1,
+		"cardio":      2,
+		"stretching":  3,
+		"plyometrics": 4,
+		"olympic":     5,
+	}
+
 	db.MustExec(schema)
 
 	tx := db.MustBegin()
@@ -143,14 +164,42 @@ func prepareDatabase(db *sqlx.DB, data ExerciseWrapper) {
 		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
 		fmt.Println("Uploading decoded data to Postgres")
 
-		tx.MustExec("INSERT INTO exercises_categories (exercise_type) VALUES ($1), ($2), ($3)", "strength", "cardio", "stretching")
+		tx.MustExec("INSERT INTO exercises_categories (exercise_type) VALUES ($1), ($2), ($3), ($4), ($5)", "strength", "cardio", "stretching", "plyometrics", "olympic")
 
 		for i := 0; i < len(data.Exercises); i++ {
-			tx.MustExec("INSERT INTO exercises (name, description, category_id, equipment, primary_muscle, secondary_muscle) VALUES ($1, $2, $3, $4, $5, $6)", data.Exercises[i].Name, data.Exercises[i].Description, data.Exercises[i].Category, data.Exercises[i].Equipment, data.Exercises[i].PrimaryMuscles, data.Exercises[i].SecondaryMuscles)
+			var startImg, peakImg *string
+			secondaryMuscles := data.Exercises[i].SecondaryMuscles
+
+			// For each exercise check the images urls, if secondaryMuscles is present, what id to add for exercise category
+			// Some exercises might have only one image 90-90-hold-main.webp
+			// And some might have two 90-90-switch-peak.webp and 90-90-switch-start.webp
+			if data.Exercises[i].Images.Flat.Main != nil {
+				startImg = buildImageURL(s3Endpoint, s3Bucket, data.Exercises[i].Images.Flat.Main)
+				peakImg = nil
+			} else {
+				startImg = buildImageURL(s3Endpoint, s3Bucket, data.Exercises[i].Images.Flat.Start)
+				peakImg = buildImageURL(s3Endpoint, s3Bucket, data.Exercises[i].Images.Flat.Peak)
+			}
+			if secondaryMuscles == nil {
+				secondaryMuscles = []string{}
+			}
+			categoryID, ok := categoryIDs[data.Exercises[i].Category]
+			if !ok {
+				fmt.Printf("Unknown category %q for exercise %q", data.Exercises[i].Category, data.Exercises[i].Name)
+			}
+			tx.MustExec("INSERT INTO exercises (name, description, category_id, equipment, primary_muscle, secondary_muscles, image_start_url, image_peak_url) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", data.Exercises[i].Name, data.Exercises[i].Description, categoryID, data.Exercises[i].Equipment, data.Exercises[i].PrimaryMuscles, secondaryMuscles, startImg, peakImg)
 		}
-		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
 	}
 	tx.Commit()
+	fmt.Printf("Successfully uploaded %d exercises.\n", len(data.Exercises))
+}
+
+func buildImageURL(endpoint, bucket string, path *string) *string {
+	if path == nil {
+		return nil
+	}
+	fullURL := fmt.Sprintf("%s/%s/%s", endpoint, bucket, *path)
+	return &fullURL
 }
 
 func setupS3Client() *s3.Client {
