@@ -29,5 +29,9 @@ go.work.sum
 .env
 
 # Editor/IDE
-# .idea/
+.idea/
 # .vscode/
+
+.DS_Store
+db_prep/exercises.json
+db_prep/images/

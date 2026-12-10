@@ -3,24 +3,27 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"log"
-	"os"
-	"slices"
-	"time"
-
 	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/jmoiron/sqlx"
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
 )
 
 var schema = `
+DROP TABLE IF EXISTS logs, workout_junction, workouts, exercises, exercises_categories, users CASCADE;
+
 CREATE TABLE users (
     id SERIAL PRIMARY KEY,
     username VARCHAR(50) UNIQUE NOT NULL,
@@ -29,42 +32,47 @@ CREATE TABLE users (
 
 CREATE TABLE exercises_categories (
     id SERIAL PRIMARY KEY,
-    exercise_type TEXT NOT NULL
+    exercise_type TEXT UNIQUE NOT NULL
 );
 
 CREATE TABLE exercises (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT,
-    category_id INT REFERENCES exercises_categories(id),
+    category_id INT NOT NULL REFERENCES exercises_categories(id),
     equipment TEXT,
-    primary_muscle TEXT,
-    secondary_muscles TEXT[], 
+    primary_muscles TEXT[],
+    secondary_muscles TEXT[],
     image_start_url TEXT,
     image_peak_url TEXT
 );
 
 CREATE TABLE workouts (
     id SERIAL PRIMARY KEY,
-    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+    user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     workout_name TEXT NOT NULL
 );
 
 CREATE TABLE workout_junction (
     id SERIAL PRIMARY KEY,
-    workout_id INT REFERENCES workouts(id) ON DELETE CASCADE,
-    exercise_id INT REFERENCES exercises(id) ON DELETE CASCADE
+    workout_id INT NOT NULL REFERENCES workouts(id) ON DELETE CASCADE,
+    exercise_id INT NOT NULL REFERENCES exercises(id) ON DELETE CASCADE
 );
 
 CREATE TABLE logs (
     id SERIAL PRIMARY KEY,
-    junction_id INT REFERENCES workout_junction(id) ON DELETE CASCADE,
+    junction_id INT NOT NULL REFERENCES workout_junction(id) ON DELETE CASCADE,
     set_number INT NOT NULL,
     weight DOUBLE PRECISION,
     reps INT,
-    time_recorded TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    time_recorded TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 `
+
+const (
+	exercisesFile = "exercises.json"
+	imagesDir     = "images/flat"
+)
 
 // Accessing nested information in json
 type ExerciseWrapper struct {
@@ -78,7 +86,7 @@ type Exercise struct {
 	Equipment        string         `json:"equipment"`
 	PrimaryMuscles   []string       `json:"primary_muscles"`
 	SecondaryMuscles []string       `json:"secondary_muscles"`
-	Images           ExerciseImages `json:"images""`
+	Images           ExerciseImages `json:"images"`
 }
 
 type ExerciseImages struct {
@@ -91,107 +99,194 @@ type FlatImages struct {
 	Peak  *string `json:"peak"`
 }
 
-func main() {
+// Config holds every setting the script reads from .env
+type Config struct {
+	PsqlHost     string
+	PsqlPort     string
+	PsqlUser     string
+	PsqlPassword string
+	PsqlDBName   string
+	S3Endpoint   string
+	S3AccessKey  string
+	S3SecretKey  string
+	S3Region     string
+	S3Bucket     string
+}
 
-	file, err := os.Open("exercises.json")
+func main() {
+	verbose := flag.Bool("verbose", false, "enable per-item debug logging")
+	flag.Parse()
+
+	logLevel := slog.LevelInfo
+	if *verbose {
+		logLevel = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel})))
+
+	// All the real work happens in run(), so every error ends up here in one place
+	if err := run(); err != nil {
+		slog.Error("Database preparation failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx := context.Background()
+
+	if err := godotenv.Load(); err != nil {
+		return fmt.Errorf("load .env file: %w", err)
+	}
+	cfg, err := loadConfig()
 	if err != nil {
-		log.Fatalf("Failed to open file: %v", err)
+		return err
+	}
+
+	data, err := readExercises(exercisesFile)
+	if err != nil {
+		return err
+	}
+
+	db, err := connectToDb(cfg)
+	if err != nil {
+		return fmt.Errorf("connect to database: %w", err)
+	}
+	defer db.Close()
+
+	s3Client, err := setupS3Client(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if err := prepareS3(ctx, s3Client, cfg.S3Bucket); err != nil {
+		return err
+	}
+	return prepareDatabase(db, data, cfg)
+}
+
+// loadConfig reads all required environment variables and reports every missing one at once
+func loadConfig() (Config, error) {
+	var missing []string
+	get := func(key string) string {
+		value := os.Getenv(key)
+		if value == "" {
+			missing = append(missing, key)
+		}
+		return value
+	}
+
+	cfg := Config{
+		PsqlHost:     get("PSQL_HOST"),
+		PsqlPort:     get("PSQL_PORT"),
+		PsqlUser:     get("PSQL_USER"),
+		PsqlPassword: get("PSQL_PASSWORD"),
+		PsqlDBName:   get("PSQL_DB_NAME"),
+		S3Endpoint:   get("S3_ENDPOINT"),
+		S3AccessKey:  get("S3_ACCESS_KEY"),
+		S3SecretKey:  get("S3_SECRET_KEY"),
+		S3Region:     get("S3_REGION"),
+		S3Bucket:     get("S3_BUCKET_NAME"),
+	}
+
+	if len(missing) > 0 {
+		return Config{}, fmt.Errorf("missing environment variables: %v", missing)
+	}
+	return cfg, nil
+}
+
+func readExercises(path string) (ExerciseWrapper, error) {
+	var data ExerciseWrapper
+
+	file, err := os.Open(path)
+	if err != nil {
+		return data, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer file.Close()
 
-	err = godotenv.Load()
-
-	if err != nil {
-		log.Fatal("Error loading .env file")
+	if err := json.NewDecoder(file).Decode(&data); err != nil {
+		return data, fmt.Errorf("decode %s: %w", path, err)
 	}
-
-	host := os.Getenv("PSQL_HOST")
-	port := os.Getenv("PSQL_PORT")
-	user := os.Getenv("PSQL_USER")
-	password := os.Getenv("PSQL_PASSWORD")
-	dbname := os.Getenv("PSQL_DB_NAME")
-
-	db, err := connectToDb(host, port, user, password, dbname)
-
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	var data ExerciseWrapper
-
-	decoder := json.NewDecoder(file)
-	err = decoder.Decode(&data)
-
-	if err != nil {
-		log.Fatalf("Failed to decode JSON: %v", err)
-	}
-
-	s3Client := setupS3Client()
-	prepareS3(s3Client)
-	prepareDatabase(db, data)
-
-	defer db.Close()
+	return data, nil
 }
 
-func connectToDb(host string, port string, user string, password string, dbname string) (*sqlx.DB, error) {
+func connectToDb(cfg Config) (*sqlx.DB, error) {
 	psqlInfo := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
-		host, port, user, password, dbname)
+		cfg.PsqlHost, cfg.PsqlPort, cfg.PsqlUser, cfg.PsqlPassword, cfg.PsqlDBName)
 
 	// SQLX opens and pings the DB
-	db, err := sqlx.Connect("postgres", psqlInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return db, nil
+	return sqlx.Connect("postgres", psqlInfo)
 }
 
-func prepareDatabase(db *sqlx.DB, data ExerciseWrapper) {
-	s3Endpoint := os.Getenv("S3_ENDPOINT")
-	s3Bucket := os.Getenv("S3_BUCKET_NAME")
-	categoryIDs := map[string]int{
-		"strength":    1,
-		"cardio":      2,
-		"stretching":  3,
-		"plyometrics": 4,
-		"olympic":     5,
+func prepareDatabase(db *sqlx.DB, data ExerciseWrapper, cfg Config) error {
+	start := time.Now()
+	categories := []string{"strength", "cardio", "stretching", "plyometrics", "olympic"}
+	categoryIDs := map[string]int{}
+	inserted := 0
+
+	if _, err := db.Exec(schema); err != nil {
+		return fmt.Errorf("create schema: %w", err)
 	}
 
-	db.MustExec(schema)
+	tx, err := db.Beginx()
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback()
 
-	tx := db.MustBegin()
-	if len(data.Exercises) > 0 {
-		fmt.Printf("Successfully loaded %d exercises.\n", len(data.Exercises))
-		fmt.Println("Uploading decoded data to Postgres")
+	slog.Info("Uploading decoded exercises to postgres", "count", len(data.Exercises))
 
-		tx.MustExec("INSERT INTO exercises_categories (exercise_type) VALUES ($1), ($2), ($3), ($4), ($5)", "strength", "cardio", "stretching", "plyometrics", "olympic")
-
-		for i := 0; i < len(data.Exercises); i++ {
-			var startImg, peakImg *string
-			secondaryMuscles := data.Exercises[i].SecondaryMuscles
-
-			// For each exercise check the images urls, if secondaryMuscles is present, what id to add for exercise category
-			// Some exercises might have only one image 90-90-hold-main.webp
-			// And some might have two 90-90-switch-peak.webp and 90-90-switch-start.webp
-			if data.Exercises[i].Images.Flat.Main != nil {
-				startImg = buildImageURL(s3Endpoint, s3Bucket, data.Exercises[i].Images.Flat.Main)
-				peakImg = nil
-			} else {
-				startImg = buildImageURL(s3Endpoint, s3Bucket, data.Exercises[i].Images.Flat.Start)
-				peakImg = buildImageURL(s3Endpoint, s3Bucket, data.Exercises[i].Images.Flat.Peak)
-			}
-			if secondaryMuscles == nil {
-				secondaryMuscles = []string{}
-			}
-			categoryID, ok := categoryIDs[data.Exercises[i].Category]
-			if !ok {
-				fmt.Printf("Unknown category %q for exercise %q", data.Exercises[i].Category, data.Exercises[i].Name)
-			}
-			tx.MustExec("INSERT INTO exercises (name, description, category_id, equipment, primary_muscle, secondary_muscles, image_start_url, image_peak_url) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", data.Exercises[i].Name, data.Exercises[i].Description, categoryID, data.Exercises[i].Equipment, data.Exercises[i].PrimaryMuscles, secondaryMuscles, startImg, peakImg)
+	// Insert each category and ask Postgres which id it assigned
+	for _, category := range categories {
+		var id int
+		if err := tx.Get(&id, "INSERT INTO exercises_categories (exercise_type) VALUES ($1) RETURNING id", category); err != nil {
+			return fmt.Errorf("insert category %q: %w", category, err)
 		}
+		categoryIDs[category] = id
 	}
-	tx.Commit()
-	fmt.Printf("Successfully uploaded %d exercises.\n", len(data.Exercises))
+
+	for _, ex := range data.Exercises {
+		categoryID, ok := categoryIDs[ex.Category]
+		if !ok {
+			slog.Warn("Skipping exercise with unknown category", "category", ex.Category, "exercise", ex.Name)
+			continue
+		}
+
+		// Some exercises have only one image (90-90-hold-main.webp),
+		// others have two (90-90-switch-start.webp and 90-90-switch-peak.webp)
+		var startImg, peakImg *string
+		if ex.Images.Flat.Main != nil {
+			startImg = buildImageURL(cfg.S3Endpoint, cfg.S3Bucket, ex.Images.Flat.Main)
+		} else {
+			startImg = buildImageURL(cfg.S3Endpoint, cfg.S3Bucket, ex.Images.Flat.Start)
+			peakImg = buildImageURL(cfg.S3Endpoint, cfg.S3Bucket, ex.Images.Flat.Peak)
+		}
+
+		// Store an empty array instead of NULL when there are no secondary muscles
+		secondaryMuscles := ex.SecondaryMuscles
+		if secondaryMuscles == nil {
+			secondaryMuscles = []string{}
+		}
+
+		_, err := tx.Exec(
+			`INSERT INTO exercises (name, description, category_id, equipment, primary_muscles, secondary_muscles, image_start_url, image_peak_url)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			ex.Name, ex.Description, categoryID, ex.Equipment, ex.PrimaryMuscles, secondaryMuscles, startImg, peakImg)
+		if err != nil {
+			return fmt.Errorf("insert exercise %q: %w", ex.Name, err)
+		}
+
+		inserted++
+		slog.Debug("Staged exercise", "name", ex.Name, "category_id", categoryID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+
+	slog.Info("Postgres seeding complete",
+		"inserted", inserted,
+		"skipped", len(data.Exercises)-inserted,
+		"duration", time.Since(start).Round(time.Millisecond),
+	)
+	return nil
 }
 
 func buildImageURL(endpoint, bucket string, path *string) *string {
@@ -202,83 +297,89 @@ func buildImageURL(endpoint, bucket string, path *string) *string {
 	return &fullURL
 }
 
-func setupS3Client() *s3.Client {
-	endpoint := os.Getenv("S3_ENDPOINT")
-	accessKey := os.Getenv("S3_ACCESS_KEY")
-	secretKey := os.Getenv("S3_SECRET_KEY")
-	region := os.Getenv("S3_REGION")
+func setupS3Client(ctx context.Context, cfg Config) (*s3.Client, error) {
+	creds := credentials.NewStaticCredentialsProvider(cfg.S3AccessKey, cfg.S3SecretKey, "")
 
-	creds := credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")
-
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithRegion(region),
+	awsCfg, err := config.LoadDefaultConfig(ctx,
+		config.WithRegion(cfg.S3Region),
 		config.WithCredentialsProvider(creds),
 	)
-
 	if err != nil {
-		log.Fatalf("Unable to load SDK config, %v", err)
+		return nil, fmt.Errorf("load S3 SDK config: %w", err)
 	}
 
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(cfg.S3Endpoint)
 		o.UsePathStyle = true
 	})
-
-	return client
-
+	return client, nil
 }
 
-func prepareS3(client *s3.Client) {
-	bucketName := os.Getenv("S3_BUCKET_NAME")
-	_, err := client.CreateBucket(context.TODO(), &s3.CreateBucketInput{
+func prepareS3(ctx context.Context, client *s3.Client, bucketName string) error {
+	start := time.Now()
+
+	if err := createBucket(ctx, client, bucketName); err != nil {
+		return err
+	}
+
+	entries, err := os.ReadDir(imagesDir)
+	if err != nil {
+		return fmt.Errorf("read images directory: %w", err)
+	}
+
+	uploaded, failed := 0, 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+
+		imgPath := imagesDir + "/" + entry.Name()
+		if err := uploadFile(ctx, client, bucketName, imgPath); err != nil {
+			slog.Error("Could not upload image", "file", imgPath, "error", err)
+			failed++
+			continue
+		}
+
+		uploaded++
+		slog.Debug("Uploaded exercise image", "name", entry.Name())
+	}
+
+	slog.Info("S3 seeding complete",
+		"uploaded", uploaded,
+		"failed", failed,
+		"duration", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func createBucket(ctx context.Context, client *s3.Client, bucketName string) error {
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String(bucketName),
 	})
 
-	if err != nil {
-		fmt.Printf("Bucket creation note: %v\n", err)
-	} else {
-		fmt.Println("Bucket created successfully!")
-
-		entries, err := os.ReadDir("images/flat")
-
-		if err != nil {
-			fmt.Printf("Could not read images directory: %v", err)
-		} else {
-			count := 0
-			fileNames := []string{}
-			for _, entry := range entries {
-				if !entry.IsDir() {
-					fileNames = slices.Insert(fileNames, count, entry.Name())
-					count++
-				}
-			}
-			for i := 0; i < count; i++ {
-				imgPath := "images/flat/" + fileNames[i]
-				file, err := os.Open(imgPath)
-
-				if err != nil {
-					fmt.Printf("Couldn't open file %v to upload. Error: %v\n", fileNames[i], err)
-				} else {
-					defer file.Close()
-					_, err := client.PutObject(context.TODO(), &s3.PutObjectInput{
-						Bucket: aws.String(bucketName),
-						Key:    aws.String(imgPath),
-						Body:   file,
-					})
-					if err != nil {
-						fmt.Printf("Could not upload the file: %v", err)
-					} else {
-						err = s3.NewObjectExistsWaiter(client).Wait(
-							context.TODO(), &s3.HeadObjectInput{Bucket: aws.String(bucketName), Key: aws.String(imgPath)}, time.Minute)
-						if err != nil {
-							fmt.Printf("Failed attempt to wait for object %s to exists. \n", imgPath)
-						} else {
-							fmt.Printf("Successfully uploaded %s to %s bucket. \n", imgPath, bucketName)
-						}
-					}
-				}
-			}
-		}
+	var alreadyOwned *types.BucketAlreadyOwnedByYou
+	var alreadyExists *types.BucketAlreadyExists
+	switch {
+	case err == nil:
+		slog.Info("Bucket created successfully", "name", bucketName)
+	case errors.As(err, &alreadyOwned), errors.As(err, &alreadyExists):
+		slog.Info("Bucket already exists, reusing it", "name", bucketName)
+	default:
+		return fmt.Errorf("create S3 bucket %q: %w", bucketName, err)
 	}
+	return nil
+}
 
+func uploadFile(ctx context.Context, client *s3.Client, bucketName, path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucketName),
+		Key:    aws.String(path),
+		Body:   file,
+	})
+	return err
 }
